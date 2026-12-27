@@ -1,0 +1,310 @@
+export interface Env {
+  SUPABASE_URL: string;
+  SUPABASE_SERVICE_ROLE_KEY: string;
+  AUTHORITY_CORE_URL: string;
+  ALLOWED_ORIGINS?: string;
+  API_VERSION?: string;
+}
+
+type SessionRow = { session_id: string; actor_id: string; expires_at: string };
+type AdminRow = { id: string; email: string; full_name: string | null; role: string };
+type MissionRow = Record<string, unknown> & { id: string };
+type TransactionRow = { id: string; mission_id: string | null; bank_evidence_id: string | null };
+
+const VERSION = "1.0.0";
+const MAX_QUEUE_SIZE = 100;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const encoder = new TextEncoder();
+
+function requestHeaders(request: Request, env: Env, requestId: string): Headers {
+  const headers = new Headers({
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store, max-age=0",
+    "Pragma": "no-cache",
+    "X-Request-ID": requestId,
+    "X-Authority-API-Version": env.API_VERSION || VERSION,
+    "X-Authority-Assist-Version": VERSION,
+    "Vary": "Origin",
+  });
+  const origin = request.headers.get("Origin");
+  const allowed = (env.ALLOWED_ORIGINS || "").split(",").map((x) => x.trim()).filter(Boolean);
+  if (origin && allowed.includes(origin)) {
+    headers.set("Access-Control-Allow-Origin", origin);
+    headers.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID");
+    headers.set("Access-Control-Max-Age", "86400");
+  }
+  return headers;
+}
+
+function json(request: Request, env: Env, requestId: string, status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: requestHeaders(request, env, requestId) });
+}
+
+function ok(request: Request, env: Env, requestId: string, data: unknown): Response {
+  return json(request, env, requestId, 200, { success: true, version: env.API_VERSION || VERSION, data, request_id: requestId });
+}
+
+function fail(request: Request, env: Env, requestId: string, status: number, code: string, message: string): Response {
+  return json(request, env, requestId, status, { success: false, version: env.API_VERSION || VERSION, error: { code, message }, request_id: requestId });
+}
+
+function bearer(request: Request): string {
+  const match = (request.headers.get("Authorization") || "").match(/^Bearer\s+(.+)$/i);
+  return match?.[1]?.trim() || "";
+}
+
+function base64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+// IMPORTANT: Core Authority API stores SHA-256 token hashes as standard Base64,
+// not hexadecimal. This must remain byte-for-byte compatible with its sessions.
+async function sha256Base64(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
+  return base64(new Uint8Array(digest));
+}
+
+async function db<T>(env: Env, path: string, init: RequestInit = {}): Promise<T> {
+  if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) throw new Error("DATABASE_NOT_CONFIGURED");
+  const headers = new Headers(init.headers);
+  headers.set("apikey", env.SUPABASE_SERVICE_ROLE_KEY);
+  headers.set("Authorization", `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`);
+  headers.set("Accept", "application/json");
+  const response = await fetch(`${env.SUPABASE_URL.replace(/\/+$/, "")}/rest/v1/${path}`, { ...init, headers });
+  const raw = await response.text();
+  let parsed: unknown = null;
+  if (raw) { try { parsed = JSON.parse(raw); } catch { parsed = raw; } }
+  if (!response.ok) {
+    console.error("Authority Assist database error", { status: response.status, path, code: (parsed as any)?.code || null });
+    throw new Error("DATABASE_QUERY_FAILED");
+  }
+  return parsed as T;
+}
+
+async function authenticate(request: Request, env: Env): Promise<AdminRow | null> {
+  const token = bearer(request);
+  if (token.length < 32) return null;
+  const tokenHash = await sha256Base64(token);
+  const sessionQuery = new URLSearchParams({
+    select: "session_id,actor_id,expires_at",
+    token_hash: `eq.${tokenHash}`,
+    revoked_at: "is.null",
+    expires_at: `gt.${new Date().toISOString()}`,
+    limit: "1",
+  });
+  const sessions = await db<SessionRow[]>(env, `strategic_authority_sessions?${sessionQuery}`);
+  const session = sessions[0];
+  if (!session) return null;
+  const actorQuery = new URLSearchParams({
+    select: "id,email,full_name,role",
+    id: `eq.${session.actor_id}`,
+    role: "eq.strategic_lead",
+    limit: "1",
+  });
+  const actors = await db<AdminRow[]>(env, `admin?${actorQuery}`);
+  return actors[0] || null;
+}
+
+function missionIdFromPath(raw: string): string | null {
+  let decoded = "";
+  try { decoded = decodeURIComponent(raw).trim(); } catch { return null; }
+  if (!decoded || decoded.length > 160 || /[\u0000-\u001f]/.test(decoded)) return null;
+  return decoded;
+}
+
+async function missionDetail(env: Env, missionId: string): Promise<unknown | null> {
+  const missionQuery = new URLSearchParams({
+    select: "id,client_name,client_email,status,payment_status,payment_verified,payment_verified_at,gross_client_quote,estimated_lower,estimated_upper,created_at,workflow_mode,legs,departure_airport,destination_airport,etd,aircraft_class,pax,operator_id",
+    id: `eq.${missionId}`,
+    limit: "1",
+  });
+  const missions = await db<MissionRow[]>(env, `missions?${missionQuery}`);
+  const mission = missions[0];
+  if (!mission) return null;
+
+  const documentQuery = new URLSearchParams({
+    select: "id,mission_id,doc_type,file_url,compliance_score,created_at,document_event_id,expiry_date",
+    mission_id: `eq.${missionId}`,
+    order: "created_at.desc",
+    limit: "200",
+  });
+  const assuranceQuery = new URLSearchParams({
+    select: "id,mission_id,pillar,evidence_type,evidence_status,source_type,source_reference,valid_until,evidence_payload,verified_by,created_at",
+    mission_id: `eq.${missionId}`,
+    order: "created_at.desc",
+    limit: "300",
+  });
+  const [documents, rawAssurance] = await Promise.all([
+    db<Record<string, unknown>[]>(env, `mission_documents?${documentQuery}`),
+    db<Record<string, any>[]>(env, `mission_assurance_evidence?${assuranceQuery}`),
+  ]);
+  return {
+    mission,
+    assurance: rawAssurance.map((item) => ({
+      id: item.id, mission_id: item.mission_id, pillar: item.pillar ?? null,
+      status: item.evidence_status ?? null, source_type: item.source_type ?? null,
+      source_reference: item.source_reference ?? null,
+      reason: typeof item.evidence_payload?.reason === "string" ? item.evidence_payload.reason : null,
+      valid_until: item.valid_until ?? null, actor_id: item.verified_by ?? null, created_at: item.created_at ?? null,
+    })),
+    documents: documents.map((item: any) => ({
+      id: item.id, mission_id: item.mission_id, document_type: item.doc_type ?? null,
+      title: item.doc_type ?? null, file_name: item.file_url ? String(item.file_url).split("/").pop() : null,
+      status: null, created_at: item.created_at ?? null,
+    })),
+  };
+}
+
+async function assurance(env: Env, missionId: string): Promise<unknown> {
+  const query = new URLSearchParams({
+    select: "id,mission_id,pillar,evidence_type,evidence_status,source_type,source_reference,valid_until,evidence_payload,verified_by,created_at",
+    mission_id: `eq.${missionId}`, order: "created_at.desc", limit: "300",
+  });
+  const rows = await db<Record<string, any>[]>(env, `mission_assurance_evidence?${query}`);
+  return { evidence: rows.map((item) => ({ ...item, status: item.evidence_status ?? null,
+    reason: typeof item.evidence_payload?.reason === "string" ? item.evidence_payload.reason : null,
+    actor_id: item.verified_by ?? null })) };
+}
+
+async function audit(env: Env, missionId: string): Promise<unknown> {
+  const authorityQuery = new URLSearchParams({
+    select: "id,mission_id,actor_id,action,target_type,target_id,previous_state,new_state,reason,request_id,created_at",
+    mission_id: `eq.${missionId}`, order: "created_at.desc", limit: "500",
+  });
+  const pivotQuery = new URLSearchParams({
+    select: "*", mission_id: `eq.${missionId}`, order: "evaluated_at.desc", limit: "500",
+  });
+  const [authorityAudit, pivots] = await Promise.all([
+    db<Record<string, any>[]>(env, `strategic_authority_audit?${authorityQuery}`),
+    db<Record<string, any>[]>(env, `mission_pivot_events?${pivotQuery}`),
+  ]);
+  return {
+    authority_audit: authorityAudit.map((item) => ({ ...item, details: {
+      reason: item.reason, target_type: item.target_type, target_id: item.target_id,
+      previous_state: item.previous_state, new_state: item.new_state, request_id: item.request_id,
+    } })),
+    pivot_events: pivots.map((item) => ({ ...item,
+      event_type: item.trigger_code ?? item.action_taken ?? "Pivot Event",
+      created_at: item.evaluated_at ?? item.created_at ?? null,
+    })),
+  };
+}
+
+async function settlementQueue(env: Env): Promise<unknown> {
+  const transactionQuery = new URLSearchParams({
+    select: "id,title,cur,amount_raw,amount_formatted,status,type,created_at,mission_id,bank_evidence_id,payment_purpose",
+    type: "eq.inbound", order: "created_at.desc", limit: String(MAX_QUEUE_SIZE),
+  });
+  const transactions = await db<TransactionRow[]>(env, `payment_transactions?${transactionQuery}`);
+
+  const evidenceIds = [...new Set(transactions.map((row: any) => row.bank_evidence_id).filter(Boolean))] as string[];
+  let bankEvidence: Record<string, unknown>[] = [];
+  if (evidenceIds.length) {
+    const evidenceQuery = new URLSearchParams({
+      select: "id,provider_code,external_transaction_id,provider_reference,bank_reference,source_bank_name,source_account_name,source_account_number_masked,destination_bank_name,destination_account_number_masked,amount,currency,transaction_status,initiated_at,occurred_at,settled_at,payload_hash",
+      id: `in.(${evidenceIds.join(",")})`, transaction_status: "eq.SETTLED",
+    });
+    bankEvidence = await db<Record<string, unknown>[]>(env, `bank_transaction_evidence?${evidenceQuery}`);
+  }
+
+  // Resolve every transaction-linked mission regardless of payment_verified.
+  // Also retain the ordinary unverified mission queue. Never fabricate IDs.
+  const linkedMissionIds = [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !!id && UUID_RE.test(id)))];
+  const missionSelect = "id,client_name,client_email,status,payment_status,payment_verified,payment_verified_at,gross_client_quote,estimated_lower,estimated_upper,created_at";
+  const linkedMissions = linkedMissionIds.length
+    ? await db<MissionRow[]>(env, `missions?${new URLSearchParams({ select: missionSelect, id: `in.(${linkedMissionIds.join(",")})`, limit: String(MAX_QUEUE_SIZE) })}`)
+    : [];
+  const unverifiedMissions = await db<MissionRow[]>(env, `missions?${new URLSearchParams({
+    select: missionSelect, payment_verified: "eq.false", order: "created_at.desc", limit: String(MAX_QUEUE_SIZE),
+  })}`);
+  const byId = new Map<string, MissionRow>();
+  for (const mission of [...linkedMissions, ...unverifiedMissions]) byId.set(mission.id, mission);
+  return {
+    transactions,
+    bank_evidence: bankEvidence,
+    missions: [...byId.values()],
+    unresolved_mission_ids: [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !!id && !UUID_RE.test(id)))],
+  };
+}
+
+async function proxyCore(request: Request, env: Env, requestId: string): Promise<Response> {
+  if (!env.AUTHORITY_CORE_URL) throw new Error("CORE_API_NOT_CONFIGURED");
+  const incoming = new URL(request.url);
+  const target = new URL(incoming.pathname + incoming.search, env.AUTHORITY_CORE_URL);
+  const headers = new Headers(request.headers);
+  headers.delete("Host");
+  headers.set("X-Request-ID", requestId);
+  const upstream = await fetch(new Request(target.toString(), {
+    method: request.method, headers, body: ["GET", "HEAD"].includes(request.method) ? undefined : request.body,
+    redirect: "manual",
+  }));
+  const responseHeaders = new Headers(upstream.headers);
+  responseHeaders.set("X-Request-ID", upstream.headers.get("X-Request-ID") || requestId);
+  responseHeaders.set("X-Authority-Assist-Version", VERSION);
+  responseHeaders.set("Cache-Control", "no-store");
+  const origin = request.headers.get("Origin");
+  const allowed = (env.ALLOWED_ORIGINS || "").split(",").map((x) => x.trim()).filter(Boolean);
+  if (origin && allowed.includes(origin)) {
+    responseHeaders.set("Access-Control-Allow-Origin", origin);
+    responseHeaders.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    responseHeaders.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Request-ID");
+    responseHeaders.set("Vary", "Origin");
+  }
+  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: responseHeaders });
+}
+
+async function handle(request: Request, env: Env): Promise<Response> {
+  const requestId = request.headers.get("X-Request-ID") || crypto.randomUUID();
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const origin = request.headers.get("Origin");
+  const allowed = (env.ALLOWED_ORIGINS || "").split(",").map((x) => x.trim()).filter(Boolean);
+
+  if (origin && !allowed.includes(origin)) return fail(request, env, requestId, 403, "ORIGIN_NOT_ALLOWED", "This browser origin is not permitted.");
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: requestHeaders(request, env, requestId) });
+
+  if (request.method === "GET" && path === "/health") {
+    return ok(request, env, requestId, { service: "15D Wings Authority Assist API", status: "healthy", version: VERSION, timestamp: new Date().toISOString() });
+  }
+
+  if (request.method === "GET" && path === "/v1/authority/settlements") {
+    let actor: AdminRow | null;
+    try { actor = await authenticate(request, env); }
+    catch { return fail(request, env, requestId, 503, "AUTHORITY_SESSION_CHECK_FAILED", "The Strategic Authority session could not be validated."); }
+    if (!actor) return fail(request, env, requestId, 401, "AUTHORITY_UNAUTHORIZED", "A valid Strategic Authority session is required.");
+    try { return ok(request, env, requestId, await settlementQueue(env)); }
+    catch { return fail(request, env, requestId, 503, "AUTHORITY_SETTLEMENT_LOOKUP_FAILED", "The settlement queue could not be assembled from the current transaction and mission records."); }
+  }
+
+  const dataMatch = path.match(/^\/v1\/authority-data\/missions\/([^/]+)(?:\/(assurance|audit))?$/);
+  if (dataMatch && request.method === "GET") {
+    let actor: AdminRow | null;
+    try { actor = await authenticate(request, env); }
+    catch { return fail(request, env, requestId, 503, "AUTHORITY_SESSION_CHECK_FAILED", "The Strategic Authority session could not be validated."); }
+    if (!actor) return fail(request, env, requestId, 401, "AUTHORITY_UNAUTHORIZED", "A valid Strategic Authority session is required.");
+    const missionId = missionIdFromPath(dataMatch[1]);
+    if (!missionId) return fail(request, env, requestId, 400, "AUTHORITY_INVALID_MISSION_ID", "The mission identifier is malformed.");
+    try {
+      const resource = dataMatch[2];
+      if (resource === "assurance") return ok(request, env, requestId, await assurance(env, missionId));
+      if (resource === "audit") return ok(request, env, requestId, await audit(env, missionId));
+      const data = await missionDetail(env, missionId);
+      if (!data) return fail(request, env, requestId, 404, "AUTHORITY_MISSION_NOT_FOUND", "No mission matches the supplied mission identifier.");
+      return ok(request, env, requestId, data);
+    } catch {
+      return fail(request, env, requestId, 503, "AUTHORITY_DATA_LOOKUP_FAILED", "The requested mission data could not be retrieved.");
+    }
+  }
+
+  if (path.startsWith("/v1/authority/")) {
+    try { return await proxyCore(request, env, requestId); }
+    catch { return fail(request, env, requestId, 502, "AUTHORITY_CORE_UNAVAILABLE", "The core Strategic Authority API could not be reached."); }
+  }
+
+  return fail(request, env, requestId, 404, "ROUTE_NOT_FOUND", "The requested Authority Assist route does not exist.");
+}
+
+export default { fetch: handle };
