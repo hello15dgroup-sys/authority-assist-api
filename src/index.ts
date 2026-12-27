@@ -325,7 +325,7 @@ async function settlementQueue(env: Env): Promise<unknown> {
 
   // Resolve every transaction-linked mission regardless of payment_verified.
   // Also retain the ordinary unverified mission queue. Never fabricate IDs.
-  const linkedMissionIds = [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !!id && id.trim().length > 0 && id.length <= 160 && !/[\\u0000-\\u001f]/.test(id)))];
+  const linkedMissionIds = [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !!id && id.trim().length > 0 && id.length <= 160 && !/[\u0000-\u001f]/.test(id)))];
   const missionSelect = "id,client_name,client_email,status,payment_status,payment_verified,payment_verified_at,gross_client_quote,estimated_lower,estimated_upper,created_at";
   const linkedMissionFilter = `in.(${linkedMissionIds.map((id) => JSON.stringify(id)).join(",")})`;
   const linkedMissions = linkedMissionIds.length
@@ -340,7 +340,7 @@ async function settlementQueue(env: Env): Promise<unknown> {
     transactions,
     bank_evidence: bankEvidence,
     missions: [...byId.values()],
-    unresolved_mission_ids: [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !id || !id.trim() || id.length > 160 || /[\\u0000-\\u001f]/.test(id)))],
+    unresolved_mission_ids: [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !id || !id.trim() || id.length > 160 || /[\u0000-\u001f]/.test(id)))],
   };
 }
 
