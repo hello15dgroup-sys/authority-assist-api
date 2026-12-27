@@ -393,6 +393,52 @@ async function handle(request: Request, env: Env): Promise<Response> {
     catch { return fail(request, env, requestId, 503, "AUTHORITY_SETTLEMENT_LOOKUP_FAILED", "The settlement queue could not be assembled from the current transaction and mission records."); }
   }
 
+  if (request.method === "POST" && path === "/v1/authority/settlements/verify") {
+    let actor: AdminRow | null;
+    try { actor = await authenticate(request, env); }
+    catch { return fail(request, env, requestId, 503, "AUTHORITY_SESSION_CHECK_FAILED", "The Strategic Authority session could not be validated."); }
+    if (!actor) return fail(request, env, requestId, 401, "AUTHORITY_UNAUTHORIZED", "A valid Strategic Authority session is required.");
+    try { return await verifySettlement(request, env, requestId); }
+    catch (error) {
+      console.error("Authority Assist settlement verification failed", { requestId, code: error instanceof Error ? error.message : "UNKNOWN" });
+      return fail(request, env, requestId, 400, "AUTHORITY_SETTLEMENT_VERIFICATION_FAILED", "The bank settlement could not be verified. Check the mission and settled evidence.");
+    }
+  }
+
+  const missionRoute = path.match(/^\/v1\/authority\/missions\/([^/]+)(?:\/(payments\/manual-settlement|payments|assurance|readiness|audit))?$/);
+  if (missionRoute && (request.method === "GET" || request.method === "POST")) {
+    let actor: AdminRow | null;
+    try { actor = await authenticate(request, env); }
+    catch { return fail(request, env, requestId, 503, "AUTHORITY_SESSION_CHECK_FAILED", "The Strategic Authority session could not be validated."); }
+    if (!actor) return fail(request, env, requestId, 401, "AUTHORITY_UNAUTHORIZED", "A valid Strategic Authority session is required.");
+    const identifier = missionIdFromPath(missionRoute[1]);
+    if (!identifier) return fail(request, env, requestId, 400, "AUTHORITY_INVALID_MISSION_ID", "The mission identifier is malformed.");
+    const resource = missionRoute[2] || "";
+    try {
+      if (request.method === "GET" && resource === "payments") return ok(request, env, requestId, await missionPayments(env, identifier));
+      if (request.method === "GET" && resource === "assurance") return ok(request, env, requestId, await assurance(env, identifier));
+      if (request.method === "GET" && resource === "audit") return ok(request, env, requestId, await audit(env, identifier));
+      if (request.method === "GET" && resource === "readiness") return ok(request, env, requestId, {
+        readiness: {
+          status: "NOT_COMPUTED",
+          code: "AUTHORITY_READINESS_ENGINE_NOT_CONFIGURED",
+          explanation: "No authoritative readiness calculation function is installed in the connected database. No readiness or activation approval is inferred.",
+        },
+        activation_authorized: false,
+      });
+      if (request.method === "GET" && !resource) {
+        const data = await missionDetail(env, identifier);
+        if (!data) return fail(request, env, requestId, 404, "AUTHORITY_MISSION_NOT_FOUND", "No mission matches the supplied mission identifier.");
+        return ok(request, env, requestId, data);
+      }
+      if (request.method === "POST" && resource === "assurance") return await recordAssurance(request, env, actor, identifier, requestId);
+      if (request.method === "POST" && resource === "payments/manual-settlement") return await manualSettlement(request, env, actor, identifier, requestId);
+    } catch (error) {
+      console.error("Authority Assist mission operation failed", { requestId, resource, code: error instanceof Error ? error.message : "UNKNOWN" });
+      return fail(request, env, requestId, 400, "AUTHORITY_MISSION_OPERATION_FAILED", "The requested mission operation could not be completed. Check the mission identifier and operation inputs.");
+    }
+  }
+
   const dataMatch = path.match(/^\/v1\/authority-data\/missions\/([^/]+)(?:\/(assurance|audit))?$/);
   if (dataMatch && request.method === "GET") {
     let actor: AdminRow | null;
