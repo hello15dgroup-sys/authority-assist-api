@@ -309,7 +309,7 @@ async function verifySettlement(request: Request, env: Env, requestId: string): 
 async function settlementQueue(env: Env): Promise<unknown> {
   const transactionQuery = new URLSearchParams({
     select: "id,title,cur,amount_raw,amount_formatted,status,type,created_at,mission_id,bank_evidence_id,payment_purpose",
-    type: "eq.inbound", order: "created_at.desc", limit: String(MAX_QUEUE_SIZE),
+    type: "eq.INBOUND", order: "created_at.desc", limit: String(MAX_QUEUE_SIZE),
   });
   const transactions = await db<TransactionRow[]>(env, `payment_transactions?${transactionQuery}`);
 
