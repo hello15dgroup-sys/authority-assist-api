@@ -6,12 +6,12 @@ Supplemental compatibility and recovery Worker for the existing Strategic Author
 
 - Proxies existing `/v1/authority/*` operations to the core Authority Worker, preserving its authentication, response envelopes and request IDs.
 - Repairs the settlement queue join: every mission referenced by a returned inbound transaction is fetched by canonical mission UUID regardless of its `payment_verified` state. The unverified mission queue is also retained.
-- Provides the front-end's existing `/v1/authority-data/missions/:id`, `/assurance`, and `/audit` read contracts.
+- Provides the front-end's existing `/v1/authority-data/missions/:id`, `/assurance`, and `/audit` read contracts; mission-scoped core endpoints are also intercepted where the original API's UUID assumptions conflict with the database's text mission IDs.
 - Validates Strategic Authority sessions against the existing session table.
 
 ## Critical session compatibility detail
 
-The core Authority API stores `SHA-256(token)` as standard Base64. The previous supplemental Data API implementation calculated hexadecimal SHA-256, which cannot match those existing session rows. This Worker intentionally uses standard Base64 to match the core API byte-for-byte.
+The core Authority API stores `SHA-256(token)` as standard Base64. The previous supplemental Data API implementation calculated hexadecimal SHA-256, which cannot match those existing session rows. This Worker intentionally uses standard Base64 to match the core API byte-for-byte. The live schema stores `missions.id` as TEXT and `missions.mission_uuid` as UUID; mission references are canonical, and the existing `resolve_mission_id(text)` RPC resolves either supported identifier to the canonical text ID.
 
 ## Configuration
 
@@ -25,7 +25,12 @@ Configure `ALLOWED_ORIGINS` with the exact production front-end origin(s), comma
 ## Endpoints
 
 - `GET /health`
-- `GET /v1/authority/settlements` — authenticated, repaired settlement/mission join
+- `GET /v1/authority/settlements` — authenticated, repaired settlement/mission join (linked missions are returned even when already payment-verified)
+- `GET /v1/authority/missions/:id/payments` — authenticated text-ID compatible payment history
+- `POST /v1/authority/missions/:id/assurance` — authenticated assurance evidence recording and audit
+- `POST /v1/authority/missions/:id/payments/manual-settlement` — authenticated text-ID compatible manual settlement
+- `POST /v1/authority/settlements/verify` — authenticated text-ID compatible settlement verification
+- `GET /v1/authority/missions/:id/readiness` — returns an explicit NOT_COMPUTED result because the connected database currently has no authoritative readiness RPC; it never invents readiness.
 - `GET /v1/authority-data/missions/:id` — authenticated mission detail, assurance and documents
 - `GET /v1/authority-data/missions/:id/assurance`
 - `GET /v1/authority-data/missions/:id/audit`
