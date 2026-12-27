@@ -205,6 +205,107 @@ async function audit(env: Env, identifier: string): Promise<unknown> {
   };
 }
 
+
+async function missionPayments(env: Env, identifier: string): Promise<unknown> {
+  const missionId = await resolveMissionId(env, identifier);
+  const [transactions, verifications, financialEvents] = await Promise.all([
+    db<Record<string, unknown>[]>(env, `payment_transactions?${new URLSearchParams({ select: "*", mission_id: `eq.${missionId}`, order: "created_at.desc" })}`),
+    db<Record<string, unknown>[]>(env, `payment_verifications?${new URLSearchParams({ select: "*", mission_id: `eq.${missionId}`, order: "created_at.desc" })}`),
+    db<Record<string, unknown>[]>(env, `mission_financial_events?${new URLSearchParams({ select: "*", mission_id: `eq.${missionId}`, order: "created_at.desc" })}`),
+  ]);
+  return { transactions, verifications, financial_events: financialEvents };
+}
+
+async function recordAssurance(request: Request, env: Env, actor: AdminRow, identifier: string, requestId: string): Promise<Response> {
+  const missionId = await resolveMissionId(env, identifier);
+  const body = await request.json() as Record<string, any>;
+  const pillars = ["PERMITS","AIRCRAFT","CREW","FUEL","PAYMENT","AUTHORITY","INFORMATION"];
+  const statuses = ["UNKNOWN","SUBMITTED","PENDING","CONFIRMED","VERIFIED","REJECTED","EXPIRED","BLOCKED"];
+  const sources = ["DOCUMENT_INTELLIGENCE","OPERATOR","GROUND_INTELLIGENCE","BANK_SETTLEMENT","AIRPORT_AUTHORITY","PIC","MAINTENANCE","SYSTEM","MANUAL_REVIEW"];
+  if (!pillars.includes(body.pillar)) return fail(request, env, requestId, 400, "AUTHORITY_INVALID_PILLAR", "The assurance pillar is not supported.");
+  if (!statuses.includes(body.status)) return fail(request, env, requestId, 400, "AUTHORITY_INVALID_STATUS", "The assurance status is not supported.");
+  if (!sources.includes(body.source_type)) return fail(request, env, requestId, 400, "AUTHORITY_INVALID_SOURCE_TYPE", "The assurance source type is not supported.");
+  if (typeof body.source_reference !== "string" || !body.source_reference.trim() || body.source_reference.length > 1000) return fail(request, env, requestId, 400, "AUTHORITY_INVALID_SOURCE_REFERENCE", "A valid evidence source reference is required.");
+  if (typeof body.reason !== "string" || !body.reason.trim() || body.reason.length > 2000) return fail(request, env, requestId, 400, "AUTHORITY_INVALID_REASON", "A reason is required.");
+  let validUntil: string | null = null;
+  if (body.valid_until) {
+    const date = new Date(body.valid_until);
+    if (!Number.isFinite(date.getTime()) || date.getTime() <= Date.now()) return fail(request, env, requestId, 400, "AUTHORITY_INVALID_VALIDITY_PERIOD", "The evidence validity date must be in the future.");
+    validUntil = date.toISOString();
+  }
+  if (body.evidence_payload !== undefined && (!body.evidence_payload || typeof body.evidence_payload !== "object" || Array.isArray(body.evidence_payload))) {
+    return fail(request, env, requestId, 400, "AUTHORITY_INVALID_EVIDENCE_PAYLOAD", "Evidence payload must be a JSON object.");
+  }
+  const idempotencyKey = crypto.randomUUID();
+  const inserted = await db<Record<string, unknown>[]>(env, "mission_assurance_evidence", {
+    method: "POST", headers: { "Content-Type": "application/json", Prefer: "return=representation" },
+    body: JSON.stringify({
+      mission_id: missionId, pillar: body.pillar, evidence_type: "STRATEGIC_AUTHORITY_REVIEW",
+      evidence_status: body.status, source_type: body.source_type, source_reference: body.source_reference.trim(),
+      observed_at: new Date().toISOString(), valid_until: validUntil, verified_by: actor.id,
+      idempotency_key: idempotencyKey,
+      evidence_payload: { ...(body.evidence_payload || {}), reason: body.reason.trim(), request_id: requestId },
+    }),
+  });
+  const row = inserted[0];
+  await db(env, "strategic_authority_audit", {
+    method: "POST", headers: { "Content-Type": "application/json", Prefer: "return=minimal" },
+    body: JSON.stringify({
+      actor_id: actor.id, mission_id: missionId, action: "MISSION_ASSURANCE_RECORDED",
+      target_type: "mission_assurance_evidence", target_id: row?.id || null,
+      previous_state: {}, new_state: { pillar: body.pillar, status: body.status, source_type: body.source_type, source_reference: body.source_reference.trim() },
+      reason: body.reason.trim(), request_id: requestId,
+    }),
+  });
+  return json(request, env, requestId, 201, { success: true, version: env.API_VERSION || VERSION, data: { assurance: row, message: "Operational assurance decision recorded." }, request_id: requestId });
+}
+
+async function manualSettlement(request: Request, env: Env, actor: AdminRow, identifier: string, requestId: string): Promise<Response> {
+  const missionId = await resolveMissionId(env, identifier);
+  const body = await request.json() as Record<string, any>;
+  const currency = String(body.currency || "").toUpperCase();
+  const original = Number(body.original_amount), usd = Number(body.usd_equivalent), fx = Number(body.fx_rate);
+  const fxSource = String(body.fx_rate_source || "").trim(), reference = String(body.settlement_reference || "").trim();
+  const evidence = String(body.evidence_reference || "").trim(), reason = String(body.reason || "").trim();
+  const key = String(body.idempotency_key || "").trim(), settledAt = new Date(body.settled_at);
+  if (!["USD","NGN"].includes(currency) || ![original,usd,fx].every(Number.isFinite) || original <= 0 || usd <= 0 || fx <= 0 ||
+      body.fx_confirmed !== true || !fxSource || !reference || !evidence || !reason || !key || key.length > 128 ||
+      !Number.isFinite(settledAt.getTime()) || settledAt.getTime() > Date.now() + 5 * 60_000) {
+    return fail(request, env, requestId, 400, "AUTHORITY_INVALID_MANUAL_SETTLEMENT_INPUT", "Manual settlement fields are incomplete or invalid.");
+  }
+  if ((currency === "USD" && (fx !== 1 || Math.abs(original - usd) > 0.01)) ||
+      (currency === "NGN" && Math.abs(Number((original / fx).toFixed(2)) - usd) > 0.01)) {
+    return fail(request, env, requestId, 400, "AUTHORITY_FX_CALCULATION_MISMATCH", "The entered FX conversion does not reconcile.");
+  }
+  const result = await db<unknown>(env, "rpc/authority_manual_settlement", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      p_mission_id: missionId, p_actor_id: actor.id, p_currency: currency,
+      p_original_amount: original, p_usd_equivalent: usd, p_fx_rate: fx, p_fx_rate_source: fxSource,
+      p_fx_confirmed: true, p_settlement_reference: reference, p_evidence_reference: evidence,
+      p_settled_at: settledAt.toISOString(), p_reason: reason, p_idempotency_key: key,
+    }),
+  });
+  return json(request, env, requestId, 201, { success: true, version: env.API_VERSION || VERSION,
+    data: { settlement: result, message: "Manual settlement submitted for authoritative database processing.", mission_activation: false }, request_id: requestId });
+}
+
+async function verifySettlement(request: Request, env: Env, requestId: string): Promise<Response> {
+  const body = await request.json() as Record<string, any>;
+  const identifier = typeof body.mission_id === "string" ? body.mission_id : "";
+  const evidenceId = typeof body.bank_evidence_id === "string" ? body.bank_evidence_id : "";
+  const amount = Number(body.actual_settled_amount);
+  if (!identifier || !UUID_RE.test(evidenceId) || !Number.isFinite(amount) || amount <= 0) {
+    return fail(request, env, requestId, 400, "AUTHORITY_INVALID_SETTLEMENT_INPUT", "Mission ID, bank evidence UUID and positive settled amount are required.");
+  }
+  const missionId = await resolveMissionId(env, identifier);
+  const result = await db<unknown>(env, "rpc/verify_strategic_authority_settlement", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ p_mission_id: missionId, p_bank_evidence_id: evidenceId, p_actual_settled_amount: amount }),
+  });
+  return ok(request, env, requestId, { verification: result, message: "Bank settlement verification submitted." });
+}
+
 async function settlementQueue(env: Env): Promise<unknown> {
   const transactionQuery = new URLSearchParams({
     select: "id,title,cur,amount_raw,amount_formatted,status,type,created_at,mission_id,bank_evidence_id,payment_purpose",
