@@ -115,7 +115,17 @@ function missionIdFromPath(raw: string): string | null {
   return decoded;
 }
 
-async function missionDetail(env: Env, missionId: string): Promise<unknown | null> {
+async function resolveMissionId(env: Env, identifier: string): Promise<string> {
+  const resolved = await db<string>(env, "rpc/resolve_mission_id", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ p_identifier: identifier }),
+  });
+  if (typeof resolved !== "string" || !resolved.trim()) throw new Error("MISSION_ID_RESOLUTION_FAILED");
+  return resolved;
+}
+
+async function missionDetail(env: Env, identifier: string): Promise<unknown | null> {
+  const missionId = await resolveMissionId(env, identifier);
   const missionQuery = new URLSearchParams({
     select: "id,client_name,client_email,status,payment_status,payment_verified,payment_verified_at,gross_client_quote,estimated_lower,estimated_upper,created_at,workflow_mode,legs,departure_airport,destination_airport,etd,aircraft_class,pax,operator_id",
     id: `eq.${missionId}`,
@@ -158,7 +168,8 @@ async function missionDetail(env: Env, missionId: string): Promise<unknown | nul
   };
 }
 
-async function assurance(env: Env, missionId: string): Promise<unknown> {
+async function assurance(env: Env, identifier: string): Promise<unknown> {
+  const missionId = await resolveMissionId(env, identifier);
   const query = new URLSearchParams({
     select: "id,mission_id,pillar,evidence_type,evidence_status,source_type,source_reference,valid_until,evidence_payload,verified_by,created_at",
     mission_id: `eq.${missionId}`, order: "created_at.desc", limit: "300",
@@ -169,7 +180,8 @@ async function assurance(env: Env, missionId: string): Promise<unknown> {
     actor_id: item.verified_by ?? null })) };
 }
 
-async function audit(env: Env, missionId: string): Promise<unknown> {
+async function audit(env: Env, identifier: string): Promise<unknown> {
+  const missionId = await resolveMissionId(env, identifier);
   const authorityQuery = new URLSearchParams({
     select: "id,mission_id,actor_id,action,target_type,target_id,previous_state,new_state,reason,request_id,created_at",
     mission_id: `eq.${missionId}`, order: "created_at.desc", limit: "500",
@@ -212,10 +224,11 @@ async function settlementQueue(env: Env): Promise<unknown> {
 
   // Resolve every transaction-linked mission regardless of payment_verified.
   // Also retain the ordinary unverified mission queue. Never fabricate IDs.
-  const linkedMissionIds = [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !!id && UUID_RE.test(id)))];
+  const linkedMissionIds = [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !!id && id.trim().length > 0 && id.length <= 160 && !/[\\u0000-\\u001f]/.test(id)))];
   const missionSelect = "id,client_name,client_email,status,payment_status,payment_verified,payment_verified_at,gross_client_quote,estimated_lower,estimated_upper,created_at";
+  const linkedMissionFilter = `in.(${linkedMissionIds.map((id) => JSON.stringify(id)).join(",")})`;
   const linkedMissions = linkedMissionIds.length
-    ? await db<MissionRow[]>(env, `missions?${new URLSearchParams({ select: missionSelect, id: `in.(${linkedMissionIds.join(",")})`, limit: String(MAX_QUEUE_SIZE) })}`)
+    ? await db<MissionRow[]>(env, `missions?${new URLSearchParams({ select: missionSelect, id: linkedMissionFilter, limit: String(MAX_QUEUE_SIZE) })}`)
     : [];
   const unverifiedMissions = await db<MissionRow[]>(env, `missions?${new URLSearchParams({
     select: missionSelect, payment_verified: "eq.false", order: "created_at.desc", limit: String(MAX_QUEUE_SIZE),
@@ -226,7 +239,7 @@ async function settlementQueue(env: Env): Promise<unknown> {
     transactions,
     bank_evidence: bankEvidence,
     missions: [...byId.values()],
-    unresolved_mission_ids: [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !!id && !UUID_RE.test(id)))],
+    unresolved_mission_ids: [...new Set(transactions.map((row) => row.mission_id).filter((id): id is string => !id || !id.trim() || id.length > 160 || /[\\u0000-\\u001f]/.test(id)))],
   };
 }
 
