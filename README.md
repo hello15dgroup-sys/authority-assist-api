@@ -5,13 +5,13 @@ Supplemental compatibility and recovery Worker for the existing Strategic Author
 ## Responsibilities
 
 - Proxies existing `/v1/authority/*` operations to the core Authority Worker, preserving its authentication, response envelopes and request IDs.
-- Repairs the settlement queue join: every mission referenced by a returned inbound transaction is fetched by canonical mission UUID regardless of its `payment_verified` state. The unverified mission queue is also retained.
+- Repairs the settlement queue join: every mission referenced by a returned inbound transaction is fetched by its canonical text mission ID regardless of its `payment_verified` state. The unverified mission queue is also retained.
 - Provides the front-end's existing `/v1/authority-data/missions/:id`, `/assurance`, and `/audit` read contracts; mission-scoped core endpoints are also intercepted where the original API's UUID assumptions conflict with the database's text mission IDs.
 - Validates Strategic Authority sessions against the existing session table.
 
 ## Critical session compatibility detail
 
-The core Authority API stores `SHA-256(token)` as standard Base64. The previous supplemental Data API implementation calculated hexadecimal SHA-256, which cannot match those existing session rows. This Worker intentionally uses standard Base64 to match the core API byte-for-byte. The live schema stores `missions.id` as TEXT and `missions.mission_uuid` as UUID; mission references are canonical, and the existing `resolve_mission_id(text)` RPC resolves either supported identifier to the canonical text ID.
+The live `strategic_authority_sessions.token_hash` values are 64-character hexadecimal SHA-256 digests. The existing Strategic Authority supplemental data Worker uses the same representation. This Worker uses lowercase hexadecimal SHA-256 so existing sessions validate consistently. The live schema stores `missions.id` as TEXT and `missions.mission_uuid` as UUID; mission references are canonical, and the existing `resolve_mission_id(text)` RPC resolves either supported identifier to the canonical text ID.
 
 ## Configuration
 
@@ -36,7 +36,7 @@ Configure `ALLOWED_ORIGINS` with the exact production front-end origin(s), comma
 - `GET /v1/authority-data/missions/:id/audit`
 - Other `/v1/authority/*` paths are proxied to the existing core API.
 
-All responses are no-store and include `X-Request-ID`. No database write or mission state transition is performed by this Worker.
+All responses are no-store and include `X-Request-ID`. Recording assurance writes an evidence row and a corresponding Strategic Authority audit row. Manual settlement and settlement verification call the existing authoritative database RPCs. The Worker does not independently authorize mission activation; readiness remains `NOT_COMPUTED` until an authoritative readiness engine is installed.
 
 ## Front-end integration
 
