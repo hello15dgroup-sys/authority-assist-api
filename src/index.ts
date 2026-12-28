@@ -54,17 +54,12 @@ function bearer(request: Request): string {
   return match?.[1]?.trim() || "";
 }
 
-function base64(bytes: Uint8Array): string {
-  let binary = "";
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary);
-}
-
-// IMPORTANT: Core Authority API stores SHA-256 token hashes as standard Base64,
-// not hexadecimal. This must remain byte-for-byte compatible with its sessions.
-async function sha256Base64(value: string): Promise<string> {
+// Strategic Authority session rows store SHA-256 token hashes as lowercase
+// hexadecimal (64 characters). Keep this byte-for-byte compatible with the
+// existing core API and the live strategic_authority_sessions table.
+async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
-  return base64(new Uint8Array(digest));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function db<T>(env: Env, path: string, init: RequestInit = {}): Promise<T> {
@@ -87,7 +82,7 @@ async function db<T>(env: Env, path: string, init: RequestInit = {}): Promise<T>
 async function authenticate(request: Request, env: Env): Promise<AdminRow | null> {
   const token = bearer(request);
   if (token.length < 32) return null;
-  const tokenHash = await sha256Base64(token);
+  const tokenHash = await sha256Hex(token);
   const sessionQuery = new URLSearchParams({
     select: "session_id,actor_id,expires_at",
     token_hash: `eq.${tokenHash}`,
