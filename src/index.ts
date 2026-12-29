@@ -375,6 +375,14 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (origin && !allowed.includes(origin)) return fail(request, env, requestId, 403, "ORIGIN_NOT_ALLOWED", "This browser origin is not permitted.");
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: requestHeaders(request, env, requestId) });
 
+  // Authentication lifecycle belongs exclusively to the canonical Authority API.
+  // Assist may validate an existing Authority bearer session for supplemental routes,
+  // but it must never become a login/logout endpoint or an authentication façade.
+  if (path === "/v1/authority/login" || path === "/v1/authority/logout") {
+    return fail(request, env, requestId, 410, "AUTHORITY_CORE_DIRECT_REQUIRED",
+      "Use the canonical Strategic Authority API for login and logout. Assist only supports supplemental authenticated operations.");
+  }
+
   if (request.method === "GET" && path === "/health") {
     return ok(request, env, requestId, { service: "15D Wings Authority Assist API", status: "healthy", version: VERSION, timestamp: new Date().toISOString() });
   }
