@@ -4,7 +4,7 @@ Supplemental compatibility and recovery Worker for the existing Strategic Author
 
 ## Responsibilities
 
-- Proxies existing `/v1/authority/*` operations to the core Authority Worker, preserving its authentication, response envelopes and request IDs.
+- Proxies supported non-authentication `/v1/authority/*` operations to the core Authority Worker, preserving its response envelopes and request IDs. Login and logout are explicitly rejected here and must go directly to the canonical Authority API.
 - Repairs the settlement queue join: every mission referenced by a returned inbound transaction is fetched by its canonical text mission ID regardless of its `payment_verified` state. The unverified mission queue is also retained.
 - Provides the front-end's existing `/v1/authority-data/missions/:id`, `/assurance`, and `/audit` read contracts; mission-scoped core endpoints are also intercepted where the original API's UUID assumptions conflict with the database's text mission IDs.
 - Validates Strategic Authority sessions against the existing session table.
@@ -40,7 +40,9 @@ All responses are no-store and include `X-Request-ID`. Recording assurance write
 
 ## Front-end integration
 
-Set the server/client build variable `NEXT_PUBLIC_AUTHORITY_ASSIST_API_BASE` to the deployed Worker URL. Use it as both the Authority API base and Authority Data API base. Do not set the Supabase service-role key in any `NEXT_PUBLIC_*` variable.
+Keep `NEXT_PUBLIC_AUTHORITY_API_BASE` pointed at the existing canonical Authority Worker. The Authority app must use that core API directly for health, login, logout, and core identity/session lifecycle. Set `NEXT_PUBLIC_AUTHORITY_ASSIST_API_BASE` to this Worker only for the explicit supplemental compatibility/recovery routes. A dedicated `NEXT_PUBLIC_AUTHORITY_DATA_API_BASE` may be configured for mission-data reads; otherwise the app can use Assist's mission-data routes. Assist validates an already-issued core Authority bearer token against the existing Strategic Authority session records; it does not issue or own sessions.
+
+Do not set the Supabase service-role key in any `NEXT_PUBLIC_*` variable.
 
 ## Deployment
 
