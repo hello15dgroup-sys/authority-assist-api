@@ -7,7 +7,7 @@ Supplemental compatibility and recovery Worker for the existing Strategic Author
 - Proxies supported non-authentication `/v1/authority/*` operations to the core Authority Worker, preserving its response envelopes and request IDs. Login and logout are explicitly rejected here and must go directly to the canonical Authority API.
 - Repairs the settlement queue join: every mission referenced by a returned inbound transaction is fetched by its canonical text mission ID regardless of its `payment_verified` state. The unverified mission queue is also retained.
 - Provides the front-end's existing `/v1/authority-data/missions/:id`, `/assurance`, and `/audit` read contracts; mission-scoped core endpoints are also intercepted where the original API's UUID assumptions conflict with the database's text mission IDs.
-- Validates Strategic Authority sessions against the existing session table.
+- Validates Strategic Authority sessions against the existing session table.\n- Exposes a founder-only Operations Lead appointment route that verifies the active `icc_authority_principals` binding, signs a replay-protected HMAC request, and forwards provisioning to the dedicated ICC Worker. The ICC Worker remains the only staff identity/invitation provisioning engine and sends the invitation through the existing GAS mail engine.
 
 ## Critical session compatibility detail
 
