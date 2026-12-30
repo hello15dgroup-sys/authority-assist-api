@@ -361,7 +361,8 @@ async function proxyOperationsLeadAppointment(
     return fail(request, env, requestId, 403, "STRATEGIC_AUTHORITY_REQUIRED",
       "Only the active Strategic Authority principal may appoint an ICC Operations Lead.");
   }
-  const base = String(env.ICC_PROVISIONING_URL || "").trim().replace(/\\/+$/, "");
+  let base = String(env.ICC_PROVISIONING_URL || "").trim();
+  while (base.endsWith("/")) base = base.slice(0, -1);
   const secret = String(env.STRATEGIC_AUTHORITY_SHARED_SECRET || "");
   if (!base || secret.length < 32) {
     return fail(request, env, requestId, 503, "ICC_PROVISIONING_NOT_CONFIGURED",
@@ -375,8 +376,10 @@ async function proxyOperationsLeadAppointment(
   const preferredLanguage = typeof body.preferred_language === "string" ? body.preferred_language.trim() : "en";
   const jurisdictionIcao = typeof body.jurisdiction_icao === "string" ? body.jurisdiction_icao.trim().toUpperCase() : "";
 
-  if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) || email.length > 254 ||
-      !displayName || displayName.length > 160 ||
+  const at = email.indexOf("@");
+  const emailValid = at > 0 && at === email.lastIndexOf("@") && email.slice(at + 1).includes(".") &&
+    !Array.from(email).some((character) => character.charCodeAt(0) <= 32);
+  if (!emailValid || email.length > 254 || !displayName || displayName.length > 160 ||
       !/^[A-Z0-9]{4}$/.test(baseIcao) ||
       preferredLanguage.length > 12 ||
       (jurisdictionIcao && !/^[A-Z0-9]{4}$/.test(jurisdictionIcao))) {
