@@ -7,7 +7,8 @@ Supplemental compatibility and recovery Worker for the existing Strategic Author
 - Proxies supported non-authentication `/v1/authority/*` operations to the core Authority Worker, preserving its response envelopes and request IDs. Login and logout are explicitly rejected here and must go directly to the canonical Authority API.
 - Repairs the settlement queue join: every mission referenced by a returned inbound transaction is fetched by its canonical text mission ID regardless of its `payment_verified` state. The unverified mission queue is also retained.
 - Provides the front-end's existing `/v1/authority-data/missions/:id`, `/assurance`, and `/audit` read contracts; mission-scoped core endpoints are also intercepted where the original API's UUID assumptions conflict with the database's text mission IDs.
-- Validates Strategic Authority sessions against the existing session table.\n- Exposes a founder-only Operations Lead appointment route that verifies the active `icc_authority_principals` binding, signs a replay-protected HMAC request, and forwards provisioning to the dedicated ICC Worker. The ICC Worker remains the only staff identity/invitation provisioning engine and sends the invitation through the existing GAS mail engine.
+- Validates Strategic Authority sessions against the existing session table.
+- Exposes a founder-only Operations Lead appointment route that verifies the active `icc_authority_principals` binding, signs a replay-protected HMAC request, and forwards provisioning to the dedicated ICC Worker. The ICC Worker remains the only staff identity/invitation provisioning engine and sends the invitation through the existing GAS mail engine.
 
 ## Critical session compatibility detail
 
@@ -19,12 +20,18 @@ Set these Worker secrets (never expose them in browser environment variables):
 
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_ROLE_KEY`
+- `STRATEGIC_AUTHORITY_SHARED_SECRET` — same high-entropy secret configured on the ICC Worker for HMAC provisioning.
 
-Configure `ALLOWED_ORIGINS` with the exact production front-end origin(s), comma-separated. `AUTHORITY_CORE_URL` currently points to the existing core Worker and can be changed if its deployed URL changes.
+Configure these Worker variables:
+
+- `ALLOWED_ORIGINS` — exact production front-end origin(s), comma-separated.
+- `AUTHORITY_CORE_URL` — canonical Core Worker origin.
+- `ICC_PROVISIONING_URL` — deployed `icc-admin-15dwings` Worker origin. Set this only after confirming the actual Cloudflare workers.dev or custom-domain URL.
 
 ## Endpoints
 
 - `GET /health`
+- `POST /v1/icc/staff/operations-leads` — founder-only Operations Lead appointment; requires a valid Core session and active Strategic Authority principal, then signs and forwards the request to the ICC Worker.
 - `GET /v1/authority/settlements` — authenticated, repaired settlement/mission join (linked missions are returned even when already payment-verified)
 - `GET /v1/authority/missions/:id/payments` — authenticated text-ID compatible payment history
 - `POST /v1/authority/missions/:id/assurance` — authenticated assurance evidence recording and audit
