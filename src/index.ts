@@ -365,10 +365,8 @@ async function proxyOperationsLeadAppointment(
     return fail(request, env, requestId, 403, "STRATEGIC_AUTHORITY_REQUIRED",
       "Only the active Strategic Authority principal may appoint an ICC Operations Lead.");
   }
-  let base = String(env.ICC_PROVISIONING_URL || "").trim();
-  while (base.endsWith("/")) base = base.slice(0, -1);
   const secret = String(env.STRATEGIC_AUTHORITY_SHARED_SECRET || "");
-  if (!base || secret.length < 32) {
+  if (!env.ICC_PROVISIONING_SERVICE || secret.length < 32) {
     return fail(request, env, requestId, 503, "ICC_PROVISIONING_NOT_CONFIGURED",
       "The ICC staff provisioning bridge is not configured.");
   }
