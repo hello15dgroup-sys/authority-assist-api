@@ -8,3 +8,6 @@ AUTHORITY_CORE_URL = "https://authority.15thdlogistics.workers.dev"
 API_VERSION = "1.0.0"
 ALLOWED_ORIGINS = "https://authority.15d.name.ng"
 
+[[services]]
+binding = "ICC_PROVISIONING_SERVICE"
+service = "icc-admin-15dwings"
