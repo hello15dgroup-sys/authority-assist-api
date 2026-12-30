@@ -1,7 +1,11 @@
+type ServiceBinding = { fetch(request: Request): Promise<Response> };
+
 export interface Env {
   SUPABASE_URL: string;
   SUPABASE_SERVICE_ROLE_KEY: string;
   AUTHORITY_CORE_URL: string;
+  ICC_PROVISIONING_SERVICE?: ServiceBinding;
+  STRATEGIC_AUTHORITY_SHARED_SECRET?: string;
   ALLOWED_ORIGINS?: string;
   API_VERSION?: string;
 }
@@ -406,7 +410,7 @@ async function proxyOperationsLeadAppointment(
     (value) => value.toString(16).padStart(2, "0")).join("");
 
   try {
-    const upstream = await fetch(`${base}/internal/authority/operations-lead`, {
+    const upstream = await env.ICC_PROVISIONING_SERVICE.fetch(new Request("https://icc-admin.internal/internal/authority/operations-lead", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -416,7 +420,7 @@ async function proxyOperationsLeadAppointment(
         "X-Request-ID": requestId,
       },
       body: payload,
-    });
+    }));
     const raw = await upstream.text();
     let data: unknown = null;
     if (raw) { try { data = JSON.parse(raw); } catch { data = { message: raw.slice(0, 500) }; } }
