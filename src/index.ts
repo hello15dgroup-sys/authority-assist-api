@@ -351,28 +351,7 @@ async function isStrategicAuthority(env: Env, actor: AdminRow): Promise<boolean>
   return rows.length === 1;
 }
 
-function newAccessCode(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(18));
-  return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("").toUpperCase();
-}
-
-async function authAdminRequest(env: Env, path: string, init: RequestInit): Promise<any> {
-  const headers = new Headers(init.headers);
-  headers.set("apikey", env.SUPABASE_SERVICE_ROLE_KEY);
-  headers.set("Authorization", `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`);
-  headers.set("Content-Type", "application/json");
-  const response = await fetch(`${env.SUPABASE_URL.replace(/\\/+$/, "")}/auth/v1/${path}`, { ...init, headers });
-  const raw = await response.text();
-  let payload: any = null;
-  if (raw) { try { payload = JSON.parse(raw); } catch { payload = null; } }
-  if (!response.ok) {
-    console.error("ICC Auth Admin request failed", { status: response.status, path, code: payload?.code || payload?.msg || null });
-    throw new Error("ICC_AUTH_USER_PROVISIONING_FAILED");
-  }
-  return payload;
-}
-
-async function createOperationsLead(
+async function proxyOperationsLeadAppointment(
   request: Request,
   env: Env,
   actor: AdminRow,
@@ -382,103 +361,81 @@ async function createOperationsLead(
     return fail(request, env, requestId, 403, "STRATEGIC_AUTHORITY_REQUIRED",
       "Only the active Strategic Authority principal may appoint an ICC Operations Lead.");
   }
+  const base = String(env.ICC_PROVISIONING_URL || "").trim().replace(/\\/+$/, "");
+  const secret = String(env.STRATEGIC_AUTHORITY_SHARED_SECRET || "");
+  if (!base || secret.length < 32) {
+    return fail(request, env, requestId, 503, "ICC_PROVISIONING_NOT_CONFIGURED",
+      "The ICC staff provisioning bridge is not configured.");
+  }
 
   const body = await request.json() as Record<string, unknown>;
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const displayName = typeof body.display_name === "string" ? body.display_name.trim() : "";
   const baseIcao = typeof body.base_icao === "string" ? body.base_icao.trim().toUpperCase() : "";
   const preferredLanguage = typeof body.preferred_language === "string" ? body.preferred_language.trim() : "en";
-  const regionId = typeof body.region_id === "string" && body.region_id.trim() ? body.region_id.trim() : null;
+  const jurisdictionIcao = typeof body.jurisdiction_icao === "string" ? body.jurisdiction_icao.trim().toUpperCase() : "";
 
   if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) || email.length > 254 ||
       !displayName || displayName.length > 160 ||
       !/^[A-Z0-9]{4}$/.test(baseIcao) ||
       preferredLanguage.length > 12 ||
-      (regionId && !UUID_RE.test(regionId))) {
+      (jurisdictionIcao && !/^[A-Z0-9]{4}$/.test(jurisdictionIcao))) {
     return fail(request, env, requestId, 400, "ICC_OPERATIONS_LEAD_INPUT_INVALID",
-      "Provide a valid email, display name, four-character uppercase base ICAO, optional region UUID, and language code.");
+      "Provide a valid email, display name, four-character uppercase base ICAO, optional four-character jurisdiction ICAO, and language code.");
   }
 
-  const accessCode = newAccessCode();
-  const accessCodeHash = await sha256Hex(accessCode);
-  const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-  let authUserId: string | null = null;
+  const payload = JSON.stringify({
+    email,
+    display_name: displayName,
+    base_icao: baseIcao,
+    preferred_language: preferredLanguage || "en",
+    jurisdiction_icao: jurisdictionIcao || null,
+  });
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const nonceBytes = crypto.getRandomValues(new Uint8Array(24));
+  const nonce = Array.from(nonceBytes, (value) => value.toString(16).padStart(2, "0")).join("");
+  const bodyHash = await sha256Hex(payload);
+  const message = new TextEncoder().encode(`${timestamp}\\n${nonce}\\n${bodyHash}`);
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signatureBytes = await crypto.subtle.sign("HMAC", key, message);
+  const signature = Array.from(new Uint8Array(signatureBytes),
+    (value) => value.toString(16).padStart(2, "0")).join("");
 
   try {
-    const inviteUrl = new URL("invite", `${env.SUPABASE_URL.replace(/\\/+$/, "")}/auth/v1/`);
-    if (env.ICC_INVITE_REDIRECT_URL) inviteUrl.searchParams.set("redirect_to", env.ICC_INVITE_REDIRECT_URL);
-    const authUser = await authAdminRequest(env, inviteUrl.pathname.replace(/^\\/auth\\/v1\\//, "") + inviteUrl.search, {
+    const upstream = await fetch(`${base}/internal/authority/operations-lead`, {
       method: "POST",
-      body: JSON.stringify({ email, data: { full_name: displayName, icc_role: "OPERATIONS_LEAD" } }),
+      headers: {
+        "Content-Type": "application/json",
+        "X-15D-Authority-Timestamp": timestamp,
+        "X-15D-Authority-Nonce": nonce,
+        "X-15D-Authority-Signature": signature,
+        "X-Request-ID": requestId,
+      },
+      body: payload,
     });
-    authUserId = typeof authUser?.id === "string" ? authUser.id : typeof authUser?.user?.id === "string" ? authUser.user.id : null;
-    if (!authUserId || !UUID_RE.test(authUserId)) throw new Error("ICC_AUTH_USER_ID_MISSING");
-
-    const identity = await db<Record<string, unknown>>(env, "rpc/icc_create_staff_invitation", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        p_auth_user_id: authUserId,
-        p_base_icao: baseIcao,
-        p_authority_code: "OL",
-        p_role_code: "OPERATIONS_LEAD",
-        p_display_name: displayName,
-        p_preferred_language: preferredLanguage || "en",
-        p_region_id: regionId,
-        p_access_code_hash: accessCodeHash,
-        p_expires_at: expiresAt,
-        p_actor_user_id: actor.id,
-      }),
-    });
-
-    const staffId = typeof identity?.staff_id === "string" ? identity.staff_id : null;
-    if (!staffId) throw new Error("ICC_STAFF_IDENTITY_NOT_CREATED");
-
-    try {
-      await db(env, "icc_staff_auth_events", {
-        method: "POST",
-        headers: { Prefer: "return=minimal" },
-        body: JSON.stringify({
-          staff_id: staffId,
-          auth_user_id: authUserId,
-          event_type: "INVITATION_CREATED",
-          success: true,
-          reason_code: "STRATEGIC_AUTHORITY_APPOINTMENT",
-          user_agent: request.headers.get("User-Agent") || null,
-          metadata: { role_code: "OPERATIONS_LEAD", authority_code: "OL", request_id: requestId },
-        }),
-      });
-    } catch (eventError) {
-      console.error("ICC staff invitation audit event could not be recorded", { requestId });
+    const raw = await upstream.text();
+    let data: unknown = null;
+    if (raw) { try { data = JSON.parse(raw); } catch { data = { message: raw.slice(0, 500) }; } }
+    if (!upstream.ok) {
+      const message = typeof (data as any)?.error === "string"
+        ? (data as any).error
+        : "The ICC Worker rejected the Operations Lead appointment.";
+      return fail(request, env, requestId, upstream.status, "ICC_OPERATIONS_LEAD_CREATION_FAILED", message);
     }
-
-    return json(request, env, requestId, 201, {
+    return json(request, env, requestId, upstream.status, {
       success: true,
       version: env.API_VERSION || VERSION,
-      data: {
-        staff_id: staffId,
-        auth_user_id: authUserId,
-        icc_code: identity.icc_code,
-        authority_code: "OL",
-        role_code: "OPERATIONS_LEAD",
-        account_status: "INVITED",
-        expires_at: expiresAt,
-        access_code: accessCode,
-        access_code_delivery: "Return once to the authorised Strategic Authority client for secure hand-off.",
-      },
+      data,
       request_id: requestId,
     });
   } catch (error) {
-    if (authUserId) {
-      try { await authAdminRequest(env, `admin/users/${authUserId}`, { method: "DELETE" }); }
-      catch { console.error("ICC Auth rollback failed after invitation creation error", { requestId, authUserId }); }
-    }
-    console.error("ICC Operations Lead appointment failed", {
+    console.error("ICC Operations Lead provisioning bridge failed", {
       requestId,
       code: error instanceof Error ? error.message : "UNKNOWN",
     });
-    return fail(request, env, requestId, 503, "ICC_OPERATIONS_LEAD_CREATION_FAILED",
-      "The Operations Lead identity and invitation could not be completed. No partial staff appointment should be treated as active.");
+    return fail(request, env, requestId, 502, "ICC_PROVISIONING_BRIDGE_UNAVAILABLE",
+      "The ICC provisioning Worker could not be reached.");
   }
 }
 
@@ -534,7 +491,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     try { actor = await authenticate(request, env); }
     catch { return fail(request, env, requestId, 503, "AUTHORITY_SESSION_CHECK_FAILED", "The Strategic Authority session could not be validated."); }
     if (!actor) return fail(request, env, requestId, 401, "AUTHORITY_UNAUTHORIZED", "A valid Strategic Authority Core session is required.");
-    try { return await createOperationsLead(request, env, actor, requestId); }
+    try { return await proxyOperationsLeadAppointment(request, env, actor, requestId); }
     catch (error) {
       console.error("ICC Operations Lead route failed", { requestId, code: error instanceof Error ? error.message : "UNKNOWN" });
       return fail(request, env, requestId, 503, "ICC_OPERATIONS_LEAD_CREATION_FAILED", "The Operations Lead appointment could not be completed.");
