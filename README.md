@@ -14,7 +14,7 @@ Supplemental compatibility and recovery Worker for the existing Strategic Author
 
 The live `strategic_authority_sessions.token_hash` values are 64-character hexadecimal SHA-256 digests. The existing Strategic Authority supplemental data Worker uses the same representation. This Worker uses lowercase hexadecimal SHA-256 so existing sessions validate consistently. The live schema stores `missions.id` as TEXT and `missions.mission_uuid` as UUID; mission references are canonical, and the existing `resolve_mission_id(text)` RPC resolves either supported identifier to the canonical text ID.
 
-## Configuration
+## ICC Operations Lead provisioning\n\n`POST /v1/icc/staff/operations-leads` is restricted to the active Strategic Authority principal. Assist validates the Core bearer session, confirms the active `icc_authority_principals` record, then forwards a signed HMAC-SHA256 request over the private Cloudflare service binding `ICC_PROVISIONING_SERVICE` to the ICC Worker endpoint `/internal/authority/operations-lead`. The ICC Worker owns Supabase Auth identity creation, ICC staff invitation creation, one-time access code generation, and invitation delivery through the existing GAS mail engine. Operations Leads do not receive staff appointment permissions.\n\nConfigure the private service binding to `icc-admin-15dwings` in `wrangler.toml`, and set the same `STRATEGIC_AUTHORITY_SHARED_SECRET` as a secret on both Assist and ICC Workers. Do not put this secret in source control or browser code.\n\n## Configuration
 
 Set these Worker secrets (never expose them in browser environment variables):
 
