@@ -20,6 +20,19 @@ The live `strategic_authority_sessions.token_hash` values are 64-character hexad
 
 Configure the private service binding to `icc-admin-15dwings` in `wrangler.toml`, and set the same `STRATEGIC_AUTHORITY_SHARED_SECRET` as a secret on both Assist and ICC Workers. Do not put this secret in source control or browser code.
 
+Request body for the appointment route:
+```json
+{
+  "email": "operations.lead@example.com",
+  "display_name": "ICC Operations Lead",
+  "base_icao": "DNMM",
+  "preferred_language": "en",
+  "jurisdiction_icao": "DNMM"
+}
+```
+
+The jurisdiction is optional at the Assist boundary; when supplied, the ICC Worker must resolve it to exactly one active ICC jurisdiction. The ICC Worker creates the Supabase Auth user and ICC invitation through its existing provisioning function, then sends the one-time access code using the configured GAS mail engine. The response returns the ICC staff identity and one-time code only to the authenticated Strategic Authority caller; treat it as a secret and never log or persist it in the browser.
+
 ## Configuration
 
 The private `ICC_PROVISIONING_SERVICE` service binding is declared in `wrangler.toml` and targets the `icc-admin-15dwings` Worker. No public ICC Worker URL is required.
